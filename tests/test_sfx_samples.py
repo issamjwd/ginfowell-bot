@@ -224,3 +224,20 @@ def test_master_reaches_the_target_on_a_peaky_mix(tmp_path):
     out = render.encode_audio(wav, tmp_path / "p.m4a")
     lufs, peak = render.loudness(out)
     assert abs(lufs - render.LUFS) <= render.LOUDNESS_TOL + 1e-6 and peak <= render.MAX_TRUE_PEAK + 1e-6
+
+
+def test_master_never_lifts_silence_or_ships_over_the_peak_bar(tmp_path, monkeypatch):
+    """Code review: a near-silent mix must not get +50 dB; a mix that keeps overshooting ends under the bar."""
+    import numpy as np
+    from bot import music, render
+    quiet = music.write_wav(tmp_path / "q.wav", np.full((48000 * 2, 2), 1e-5, np.float32))
+    seen = []
+    real = render.master_filter
+    monkeypatch.setattr(render, "master_filter", lambda g, c: seen.append(g) or real(g, c))
+    render.encode_audio(quiet, tmp_path / "q.m4a")
+    assert seen and all(g <= render.GAIN_MAX for g in seen)
+    seen.clear()
+    meas = iter([(-14.0, 0.5)] * 4 + [(-15.0, -1.4)])          # overshoots every try, then a safe encode
+    monkeypatch.setattr(render, "loudness", lambda p: (-20.0, -3.0) if str(p).endswith(".wav") else next(meas))
+    render.encode_audio(quiet, tmp_path / "r.m4a")
+    assert seen[-1] < seen[0]                                   # the final rescue lowered the gain
