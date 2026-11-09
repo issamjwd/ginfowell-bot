@@ -206,9 +206,21 @@ def test_encoded_audio_stays_under_minus_one_dbtp(tmp_path, monkeypatch):
     out = render.encode_audio(wav, tmp_path / "a.m4a")
     assert render.true_peak(out) <= render.MAX_TRUE_PEAK + 1e-6
     seen = []
-    peaks = iter([0.4, -1.5])                                            # an overshoot, then a good encode
-    monkeypatch.setattr(render, "true_peak", lambda p: next(peaks))
-    real = render.loudnorm_filter
-    monkeypatch.setattr(render, "loudnorm_filter", lambda w, tp=render.TRUE_PEAK: seen.append(tp) or real(w, tp))
+    meas = iter([(-14.0, 0.4), (-14.0, -1.5)])                         # an overshoot, then a good encode
+    monkeypatch.setattr(render, "loudness", lambda p: (-20.0, -3.0) if str(p).endswith(".wav") else next(meas))
+    real = render.master_filter
+    monkeypatch.setattr(render, "master_filter", lambda g, c: seen.append(c) or real(g, c))
     render.encode_audio(wav, tmp_path / "b.m4a")
     assert seen[0] == render.TRUE_PEAK and seen[1] == pytest.approx(render.TRUE_PEAK - (0.4 - render.MAX_TRUE_PEAK) - 0.2)
+
+
+def test_master_reaches_the_target_on_a_peaky_mix(tmp_path):
+    """The published Shorts measured -15 to -16 LUFS: linear loudnorm can't add gain when peaks sit far above the
+    loudness. A quiet bed with hard transients must still land at -14 +- 0.4 LUFS and <= -1.2 dBTP."""
+    from bot import music, render
+    score = music.score(8.0, 90, 3, "tense", [1.0]) * 0.25
+    cues = [{"f": 24 * k, "kind": "impact", "gain": 0.95} for k in (1, 3, 5, 7)]
+    wav = music.write_wav(tmp_path / "p.wav", sfx.mix(score, cues, FPS, 3, room=0.05))
+    out = render.encode_audio(wav, tmp_path / "p.m4a")
+    lufs, peak = render.loudness(out)
+    assert abs(lufs - render.LUFS) <= render.LOUDNESS_TOL + 1e-6 and peak <= render.MAX_TRUE_PEAK + 1e-6
