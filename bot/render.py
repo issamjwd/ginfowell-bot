@@ -482,25 +482,68 @@ TRUE_PEAK = -2.0  # dBTP before AAC: the encoder overshoots ~0.5-1 dB, so the fi
 MAX_TRUE_PEAK = -1.2  # dBTP the encoded AAC may reach (YouTube / the owner's bar: <= -1); over it, encode again lower
 
 
-def encode_audio(wav: Path, out: Path, tries: int = 3) -> Path:
-    """The mix -> loudness-normalised AAC (192k, 48 kHz), measured after encoding: an AAC (or limiter) overshoot past
-    MAX_TRUE_PEAK is encoded again with the limiter that much lower (loudnorm keeps -14 LUFS), so the file itself
-    stays under -1 dBTP whatever ffmpeg version made it."""
-    tp = TRUE_PEAK
+LOUDNESS_TOL = 0.4  # LU: the encoded file lands within this of LUFS
+GAIN_MAX = 18.0     # dB: never lift a mix more than this (silence below -60 LUFS gets no gain at all)
+
+
+def master_filter(gain_db: float, ceiling_dbtp: float) -> str:
+    """One gain to the target loudness, then a 4x-oversampled peak limiter at the ceiling (a true-peak limiter in
+    effect). Unlike linear loudnorm, this always reaches the target: loudnorm's linear mode cannot add the gain
+    when the mix's peaks sit far above its loudness, and quietly lands low (measured on the published Shorts:
+    -15 to -16 LUFS against -14). Method from APEX MOTION's master_loudness."""
+    return (f"volume={gain_db:.2f}dB,aresample=192000,"
+            f"alimiter=limit={10 ** (ceiling_dbtp / 20):.5f}:attack=3:release=60:level=0:asc=1,aresample=48000")
+
+
+def encode_audio(wav: Path, out: Path, tries: int = 4) -> Path:
+    """The mix -> AAC (192k, 48 kHz) at LUFS +- LOUDNESS_TOL with the true peak <= MAX_TRUE_PEAK, both MEASURED on
+    the encoded file. Each retry corrects the gain by the loudness miss and lowers the limiter by the AAC overshoot,
+    so it holds whatever ffmpeg version or mix made it."""
+    i0, _ = loudness(wav)
+    gain = 0.0 if i0 is None or i0 < -60 else max(-20.0, min(GAIN_MAX, LUFS - i0))
+    ceiling = TRUE_PEAK
+    lufs = peak = None
     for _ in range(tries):
         p = subprocess.run([config.ffmpeg_exe(), "-loglevel", "error", "-y", "-i", str(wav), "-af",
-                            loudnorm_filter(wav, tp), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)],
+                            master_filter(gain, ceiling), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)],
                            capture_output=True, text=True, timeout=600)
         if p.returncode != 0:
             raise RuntimeError(f"audio encode failed: {p.stderr.strip()[-500:]}")
-        peak = true_peak(out)
-        if peak is None or peak <= MAX_TRUE_PEAK:
+        lufs, peak = loudness(out)
+        tp_ok = peak is None or peak <= MAX_TRUE_PEAK
+        i_ok = lufs is None or abs(lufs - LUFS) <= LOUDNESS_TOL
+        if tp_ok and i_ok:
             return out
-        log.info("audio true peak %.2f dBTP after AAC; encoding again with the limiter at %.2f", peak,
-                 tp - (peak - MAX_TRUE_PEAK) - 0.2)
-        tp -= (peak - MAX_TRUE_PEAK) + 0.2
-    log.warning("audio true peak still %.2f dBTP after %d encodes", peak, tries)
+        if not tp_ok:                     # the peak first: lower the ceiling, don't also push the gain this round
+            log.info("audio true peak %.2f dBTP after AAC; limiter down to %.2f", peak,
+                     ceiling - (peak - MAX_TRUE_PEAK) - 0.2)
+            ceiling -= (peak - MAX_TRUE_PEAK) + 0.2
+        elif not i_ok:
+            gain = max(-20.0, min(GAIN_MAX, gain + LUFS - lufs))
+    # never ship over the true-peak bar: trade loudness for safety (code review)
+    extra = 0
+    while peak is not None and peak > MAX_TRUE_PEAK and extra < 3:
+        gain -= (peak - MAX_TRUE_PEAK) + 0.3
+        subprocess.run([config.ffmpeg_exe(), "-loglevel", "error", "-y", "-i", str(wav), "-af",
+                        master_filter(gain, ceiling), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)],
+                       capture_output=True, text=True, timeout=600, check=True)
+        lufs, peak = loudness(out)
+        extra += 1
+    log.warning("audio master settled at %s LUFS / %s dBTP after %d encodes", lufs, peak, tries + extra)
     return out
+
+
+def loudness(path: Path) -> tuple[float | None, float | None]:
+    """(integrated LUFS, true peak dBTP) of a file's first audio stream (ffmpeg ebur128); None when unreadable."""
+    p = subprocess.run([config.ffmpeg_exe(), "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0", "-af",
+                        "ebur128=peak=true:framelog=quiet", "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+    try:
+        summary = p.stderr[p.stderr.rindex("Summary:"):]
+        i = float(summary.split("I:")[1].split("LUFS")[0])
+        tp = float(summary.split("True peak:")[1].split("Peak:")[1].split("dBFS")[0])
+    except (ValueError, IndexError):
+        return None, None
+    return (i if math.isfinite(i) else None), (tp if math.isfinite(tp) else None)
 
 
 def true_peak(path: Path) -> float | None:

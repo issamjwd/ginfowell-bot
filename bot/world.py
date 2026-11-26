@@ -898,13 +898,16 @@ def render(plan: dict, out: Path, w: int, h: int, seed: int) -> Path:
         if bed is None:
             bed = music.score(fr.total, bpm, seed % 100000, "soft", bed=("full", "box", "drone")[seed % 3])
         wav = music.write_wav(Path(td) / "music.wav", voice.place(bed, clips, music.SR))
+        # the same measured master as the footage Shorts (-14 LUFS, <= -1.2 dBTP after AAC), muxed untouched;
+        # a one-pass loudnorm here never checked the true peak or the landed loudness
+        from . import render as _render
+        aac = _render.encode_audio(wav, Path(td) / "master.m4a")
         cmd = [config.ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-               "-s", f"{w}x{h}", "-r", str(config.FPS), "-i", "-", "-i", str(wav),
+               "-s", f"{w}x{h}", "-r", str(config.FPS), "-i", "-", "-i", str(aac),
                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
-               "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
-               "-shortest", "-movflags", "+faststart", str(out)]
+               "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)]
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             for k in range(int(round(fr.total * config.FPS))):
