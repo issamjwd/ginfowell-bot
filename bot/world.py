@@ -82,7 +82,11 @@ GRIM = re.compile(r"(?i)\b(kill|killed|killing|massacre|bomb|bombing|shoot|shoot
 # labelled maps, charts and drawings read badly on a phone: photos only
 NOT_PHOTO = re.compile(r"(?i)\b(map|maps|mapped|illustration|diagram|chart|graph|plot|names|labeled|labelled|"
                        r"artist'?s? (concept|rendering|impression)|animation|infographic|logo|poster|patch|"
-                       r"simulation|model|schematic|data|stereo|anaglyph|3-d|labels)\b")
+                       r"simulation|model|schematic|data|stereo|anaglyph|3-d|labels|plaque|replica|drawing|sketch|signatures?)\b")
+# clean-room / processing photos: tagged with the mission's subject, but not a picture OF it
+LAB_SHOT = re.compile(r"(?i)\b(technicians?|workers?|engineers?|clean ?room|processing facility|checkout|"
+                      r"spin-balance|inspection|integrat(ed|ion)|astrotech|payload hazardous|test stand|"
+                      r"probe carrier|work stand|hangar)\b")
 FREE_LICENCE = re.compile(r"^(public domain|pd[- ].*|cc0.*|cc by(-sa)? \d(\.\d)?.*)$", re.I)
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December")
@@ -157,13 +161,15 @@ def clean(text: str) -> str:
 
 
 def first_sentence(text: str) -> str:
-    return re.split(r"(?<=[.!?])\s+(?=[A-Z])", clean(text), maxsplit=1)[0].strip()
+    # never split after an initial or a title ("Edwin E. Aldrin", "John L. Swigert Jr.", "Dr. Ride")
+    return re.split(r"(?<![ (][A-Z]\.)(?<!\bJr\.)(?<!\bDr\.)(?<!\bSt\.)(?<=[.!?])\s+(?=[A-Z])", clean(text),
+                    maxsplit=1)[0].strip()
 
 
 CAPTION_MAX = 80   # a NASA clip caption is read in ~4 s on a phone
 
 
-def tidy_caption(text: str) -> str:
+def tidy_caption(text: str, max_len: int = CAPTION_MAX) -> str:
     """A NASA archive sentence -> a caption: no clock times, no camera boilerplate, short.
     'Cameras outside the International Space Station captured views August 31 of Hurricane Dorian at 11:28 a.m.'
     -> 'Hurricane Dorian from the space station, August 31.'"""
@@ -177,8 +183,8 @@ def tidy_caption(text: str) -> str:
         where = "" if re.search(r"\bfrom\b", m["what"]) else " from the space station"    # never 'from .. from'
         t = f"{m['what']}{where}" + (f", {m['date']}" if m["date"] else "")
     t = re.sub(r"\s+", " ", t).strip(" ,")
-    if len(t) > CAPTION_MAX - 1:                       # cut at the last clause or word that fits
-        cut = t[:CAPTION_MAX - 1]
+    if len(t) > max_len - 1:                           # cut at the last clause or word that fits
+        cut = t[:max_len - 1]
         t = cut[:cut.rfind(",")] if "," in cut[20:] else cut[:cut.rfind(" ")]
     t = t.strip(" ,")
     return (t[:1].upper() + t[1:] + ".") if t else ""
@@ -227,9 +233,34 @@ def nasa_ok(data: dict, need: tuple[str, ...]) -> str | None:
         if "nasa" not in credit.lower():
             return None
     s = re.sub(r"^[A-Z][A-Z .,'()-]{3,60}?\s+-+\s+", "", first_sentence(desc))  # "KENNEDY SPACE CENTER, FLA. -"
+    s = re.sub(r"^\S*\d\S*\s*\([^)]{0,40}\)\s*-{2,}\s*", "", s)     # "iss059e013118 (April 4, 2019) --- "
+    s = re.sub(r"^.{0,60}?\s-{2,}\s+", "", s)                          # any other "<place/date> --- " lead
+    s = re.sub(r"(?i)^(?:nasa )?(?:image|photo) release(?: date)?:?\s+[A-Z][a-z]+\.? \d{1,2},? \d{4}\s*", "", s)
+    s = s[:1].upper() + s[1:]
     if "http" in s or not 6 <= words(s) <= 26 or not s.endswith((".", "!", "?")):
         return None
-    return s
+    on_subject = " ".join([s, str(data.get("title") or "")]).lower()
+    if not any(w in on_subject for w in need) or LAB_SHOT.search(s):
+        return None
+    cap = tidy_caption(s, 999)
+    # a still is on screen 4-6.5 s: up to 110 characters, and never cut mid-thought ("... during its."):
+    # a long sentence ends at its last whole clause that fits, or the picture is skipped
+    if len(cap) > 110:
+        cuts = [m.start() for m in re.finditer(r",| as | while | during | with | when | after | before ", cap)
+                if 30 <= m.start() <= 108]
+        cap = (cap[:cuts[-1]].rstrip(" ,") + ".") if cuts else ""
+    return cap if cap and words(cap) >= 6 else None
+
+
+def vividness(img: Image.Image | None) -> float:
+    """How strong a picture reads at a glance: large-scale contrast of a 16x16 copy (fine noise like a star
+    field averages away), plus a little colour. A lit planet limb beats a grainy detector frame."""
+    if img is None:
+        return 0.0
+    small = img.convert("RGB").resize((16, 16), Image.BOX)
+    grey = np.asarray(small.convert("L"), np.float32) / 255.0
+    sat = np.asarray(small.convert("HSV"), np.float32)[..., 1] / 255.0
+    return float(grey.std() + 0.25 * sat.mean() * grey.mean())
 
 
 def nasa_image_url(nasa_id: str) -> str:
@@ -267,17 +298,19 @@ def plan_space(rng: random.Random, recent_ids: set[str], recent_topics: set[str]
         for nid, cap in cands:
             if len(scenes) == SCENES:
                 break
-            if cap in seen:
+            lead = " ".join(cap.lower().split()[:4])   # "a white arrow marks" twice = the same picture twice
+            if cap in seen or lead in seen:
                 continue
             try:
                 im = fetch_image(nasa_image_url(nid))
             except WorldError as e:
                 log.info("skip %s: %s", nid, e)
                 continue
-            seen.add(cap)
-            scenes.append(Scene(im, cap, credit=f"NASA  ·  {nid}", seconds=read_seconds(cap), media_id=nid))
+            seen.update((cap, lead))
+            scenes.append(Scene(im, cap, credit="NASA", seconds=read_seconds(cap), media_id=nid))
         if len(scenes) < MIN_SCENES:
             continue
+        scenes.sort(key=lambda sc: -vividness(sc.image))
         hook = rng.choice(SPACE_HOOKS).format(name=name, n=len(scenes))
         hook = hook[0].upper() + hook[1:]
         ids = [s.media_id for s in scenes]
@@ -685,7 +718,7 @@ class Layout:
             self.accent = tuple(int(accent.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
         self.video_top = self.px(250)
         self.caption_top = self.px(1150)
-        self.caption_bottom = self.px(1560)   # YouTube's title and channel name start below this
+        self.caption_bottom = self.px(1460)   # YouTube's title, channel name and description start below this
         self.right = self.px(980)            # the like / comment / share buttons start right of this
 
     def px(self, v: float) -> int:
@@ -718,7 +751,7 @@ def _base(lay: Layout, plan: dict, sc: Scene, first: bool) -> tuple[np.ndarray, 
         for k, ln in enumerate(lines):
             d.text((x, y0 + k * step), ln, font=f, fill=lay.paper)
     else:       # a small label
-        f = fonts.sans(lay.px(32))
+        f = fonts.sans(lay.px(40))
         y0 = lay.px(160)
         _panel(d, lay, (x - pad, y0 - pad // 2, x + int(d.textlength(plan["label"], font=f)) + pad,
                         y0 + lay.px(40) + pad // 2), panels)
@@ -732,7 +765,7 @@ def _base(lay: Layout, plan: dict, sc: Scene, first: bool) -> tuple[np.ndarray, 
         big_f = fonts.serif(size)
     cap_f, lines = _fit_lines(d, sc.text, lay.px(50), lay.px(840), 4 if sc.big else 5)
     line_h = int(cap_f.size * 1.27)
-    cred_f = fonts.sans(lay.px(24), "medium")
+    cred_f = fonts.sans(lay.px(32), "medium")
     height = (lay.px(112) if big_f else 0) + len(lines) * line_h + lay.px(44)
     top = min(lay.caption_top, lay.caption_bottom - height - pad)
     widths = [int(d.textlength(ln, font=cap_f)) for ln in lines] + [int(d.textlength(sc.credit[:90], font=cred_f))]
@@ -799,6 +832,8 @@ class _Frames:
             self.video.append(np.memmap(raw, np.uint8, "r", shape=(n, dh, dw, 3)))
         # each photo pans its own way across the frame while it pushes in (or pulls out)
         self.moves = [(rng.choice((1, -1)), rng.uniform(-0.3, 0.3), rng.choice((1, -1))) for _ in self.scenes]
+        if self.moves:   # the opening photo: a fast, forward push (way 2) so the hook moves from frame 1
+            self.moves[0] = (self.moves[0][0], self.moves[0][1], 2)
         self.starts = np.cumsum([0.0] + [s.seconds for s in self.scenes]).tolist()
         self.total = self.starts[-1] + self.OUTRO
 
@@ -818,7 +853,7 @@ class _Frames:
         aspect = w / h
         bw, bh = (img.height * aspect, img.height) if img.width / img.height > aspect else (img.width,
                                                                                            img.width / aspect)
-        z = 1.0 + 0.12 * (e if way > 0 else 1 - e)
+        z = 1.0 + (0.12 * (e if way > 0 else 1 - e) if way != 2 else 0.28 * (1 - (1 - p) ** 2))
         cw, ch = bw / z, bh / z
         u = 0.5 + side * 0.35 * (2 * e - 1)          # across the spare width
         v = 0.5 + tilt * (2 * e - 1)                 # a little up or down

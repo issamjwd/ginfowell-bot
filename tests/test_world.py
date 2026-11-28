@@ -93,9 +93,23 @@ def test_nasa_item_filters():
     assert world.nasa_ok({"description": "This graph shows the pressure at the surface of Mars over a day."},
                          need) is None
     assert world.nasa_ok({"description": "Mars."}, need) is None                            # too short
-    s = world.nasa_ok({"description": "KENNEDY SPACE CENTER, FLA. - Workers move the Mars rover into the "
-                                      "clean room before launch day."}, need)
-    assert s.startswith("Workers move")
+    s = world.nasa_ok({"description": "KENNEDY SPACE CENTER, FLA. - The Mars rover rolls out under a clear sky "
+                                      "before launch day."}, need)
+    assert s.startswith("The Mars rover")
+    # clean-room / processing shots are not pictures OF the subject
+    assert world.nasa_ok({"description": "KENNEDY SPACE CENTER, FLA. - Workers move the Mars rover into the "
+                                         "clean room before launch day."}, need) is None
+
+
+def test_nasa_subject_must_be_in_the_caption_not_only_keywords():
+    # an "aurora" search returned THEMIS probe lab photos whose only link to auroras was the keyword list
+    themis = {"description": "At Astrotech Space Operations, the integrated THEMIS spacecraft is ready for "
+                             "spin-balance testing.", "keywords": ["THEMIS", "aurora"], "title": "THEMIS"}
+    assert world.nasa_ok(themis, ("aurora",)) is None
+    iss = {"description": "iss059e013118 (April 4, 2019) --- The aurora australis swirls above the Indian Ocean "
+                          "south of Australia as the International Space Station orbited 265 miles over Earth."}
+    cap = world.nasa_ok(iss, ("aurora",))
+    assert cap.startswith("The aurora australis") and "---" not in cap and len(cap) <= 110
 
 
 # ---------------------------------------------------------------------------------------------------- history
